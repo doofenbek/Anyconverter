@@ -36,14 +36,17 @@ COMMANDS = [
 HELP = (
     "Пришлите файл, фото, видео или голосовое и выберите формат кнопкой.\n\n"
     "Можно сразу написать нужный формат в подписи или в ответ на файл. "
-    "Например, mp3, png или «голосовое».\n\n"
+    "Например, mp3, png или «голосовое». MP3 и M4A придут как голосовые. "
+    "Для скачивания выберите «MP3 файлом» или «M4A файлом».\n\n"
     "Чтобы сохранить исходное качество, отправляйте фото как файл. "
     "Лимиты — 20 МБ на входе и 50 МБ на выходе.\n/formats — что доступно."
 )
 PRIVACY = (
     "Бот получает файл из Telegram для выбранной конвертации и удаляет временную "
     "папку после обработки. В памяти могут временно оставаться идентификаторы файлов "
-    "и их названия для работы кнопок. Сообщения и результаты остаются в чате Telegram."
+    "и их названия для работы кнопок. При включённой очереди Cloudflare через неё "
+    "проходят данные сообщения и идентификатор файла. Сам файл скачивает сервер "
+    "конвертации. Сообщения и результаты остаются в чате Telegram."
 )
 MIME = {
     "audio/mpeg": "mp3",
@@ -80,7 +83,8 @@ def formats():
     )
     if PROGRAMS["media"]:
         rows.append(
-            "OGG — файл Opus. «Голосовое» — сообщение Telegram. Из видео можно извлечь звук."
+            "OGG — файл Opus. «Голосовое» — голосовое Opus. MP3 и M4A можно получить "
+            "голосовым или файлом. Из видео можно извлечь звук."
         )
     if PROGRAMS["book"]:
         rows.append("EPUB, MOBI и AZW3 конвертируются друг в друга без DRM.")
@@ -136,8 +140,15 @@ def upload(message):
     )
 
 
-def label(dst):
-    return "🎙 Голосовое" if dst == "voice" else dst.upper()
+VOICE_FORMATS = ("mp3", "m4a")
+
+
+def label(dst, as_file=False):
+    if dst == "voice":
+        return "🎙 Голосовое"
+    if dst in VOICE_FORMATS:
+        return f"{dst.upper()} файлом" if as_file else f"🎙 {dst.upper()}"
+    return dst.upper()
 
 
 def keyboard(src):
@@ -146,6 +157,19 @@ def keyboard(src):
     if "voice" in targets:
         targets.remove("voice")
         rows.append([InlineKeyboardButton(label("voice"), callback_data="to:voice")])
+        choices = [ext for ext in VOICE_FORMATS if ext in targets]
+        if choices:
+            for as_file in (False, True):
+                prefix = "file:" if as_file else "to:"
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            label(ext, as_file), callback_data=prefix + ext
+                        )
+                        for ext in choices
+                    ]
+                )
+            targets = [ext for ext in targets if ext not in choices]
     for i in range(0, len(targets), 3):
         rows.append(
             [
@@ -175,7 +199,23 @@ async def change(message, text, markup=None):
         await message.reply_text(text, reply_markup=markup)
 
 
-async def deliver(message, file, dst):
+async def acknowledge(query, text=None, *, alert=False):
+    """A delayed callback may still request a valid conversion after its toast expires."""
+    try:
+        await query.answer(
+            text=text, show_alert=alert, read_timeout=3, connect_timeout=3
+        )
+    except TelegramError as exc:
+        log.warning("Callback acknowledgement unavailable (%s)", type(exc).__name__)
+        if (
+            text
+            and isinstance(query.message, Message)
+            and query.message.chat.type == "private"
+        ):
+            await query.message.reply_text(text)
+
+
+async def deliver(message, file, dst, as_file=False):
     remote = await message.get_bot().get_file(file.file_id, read_timeout=45)
     if (remote.file_size or 0) > MAX_INPUT:
         raise ConversionError("Входной файл больше 20 МБ.")
@@ -188,7 +228,7 @@ async def deliver(message, file, dst):
         "write_timeout": 90,
         "read_timeout": 90,
     }
-    if dst == "voice":
+    if dst == "voice" or (dst in VOICE_FORMATS and not as_file):
         await message.reply_voice(result, **options)
     else:
         await message.reply_document(
@@ -204,9 +244,10 @@ async def handle(update, context=None):
     )
     if not user or not isinstance(message, Message) or message.chat.type != "private":
         if query:
-            await query.answer("Откройте личный чат с ботом.")
+            await acknowledge(query, "Откройте личный чат с ботом.")
         return
     uid = user.id
+    as_file = False
     text = (message.text or "").strip().lower()
     cmd = text.split("@")[0]
     if not query and cmd == "/privacy":
@@ -220,20 +261,25 @@ async def handle(update, context=None):
         return
     if query:
         if not authorized(uid):
-            await query.answer("Нет доступа.", show_alert=True)
+            await acknowledge(query, "Нет доступа.", alert=True)
             return
         key = (uid, message.message_id)
         if query.data == "close":
-            await query.answer()
+            await acknowledge(query)
             menus.pop(key, None)
             await change(message, "Меню закрыто. Можно отправить новый файл.")
             return
         file = menus.get(key) or upload(message.reply_to_message)
-        dst = (query.data or "").removeprefix("to:")
+        action, _, dst = (query.data or "").partition(":")
+        as_file = action == "file"
+        if action not in {"to", "file"} or (as_file and dst not in VOICE_FORMATS):
+            await acknowledge(query, "Выберите формат из меню.")
+            return
         if not file or dst not in ROUTES.get(file.src, {}):
-            await query.answer(
+            await acknowledge(
+                query,
                 "Пришлите оригинал ещё раз или укажите формат в подписи.",
-                show_alert=True,
+                alert=True,
             )
             return
     else:
@@ -257,6 +303,9 @@ async def handle(update, context=None):
             await message.reply_text("Файл больше 20 МБ. Пришлите файл поменьше.")
             return
         dst = dst.lstrip("./")
+        if dst in {"mp3 файлом", "m4a файлом"}:
+            as_file = True
+            dst = dst.split()[0]
         dst = "voice" if dst == "голосовое" else ALIASES.get(dst, dst)
         if dst not in ROUTES[file.src]:
             size = f" · {file.size / MIB:.2f} МБ" if file.size else ""
@@ -272,23 +321,23 @@ async def handle(update, context=None):
     if uid in active or len(active) >= 4:
         busy = "Сейчас идёт обработка. Попробуйте чуть позже."
         if query:
-            await query.answer(busy)
+            await acknowledge(query, busy)
         else:
             await message.reply_text(busy)
         return
     active.add(uid)
     try:
-        progress = f"{file.src.upper()} → {label(dst)}"
+        progress = f"{file.src.upper()} → {label(dst, as_file)}"
         status = ("В очереди · " if slot.locked() else "Конвертирую · ") + progress
         if query:
-            await query.answer()
+            await acknowledge(query)
             panel = message
             await change(panel, status)
         else:
             panel = await message.reply_text(status, do_quote=True)
         try:
             async with slot:
-                await deliver(message, file, dst)
+                await deliver(message, file, dst, as_file)
             result = "Готово · " + progress
         except ConversionError as exc:
             result = str(exc)

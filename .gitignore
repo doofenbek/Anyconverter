@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 *.log
 *.zip
+.wrangler/
+.dev.vars*
+node_modules/

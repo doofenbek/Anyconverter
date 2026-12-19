@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import sys
+import time
 from collections import OrderedDict
 
 from dotenv import load_dotenv
@@ -42,17 +43,30 @@ async def telegram(request: Request, background: BackgroundTasks):
         raise HTTPException(403)
     data = await request.json()
     update_id = data["update_id"]
+    receipt = {"ok": True, "update_id": update_id}
     if update_id in recent:
-        return {"ok": True}
+        return receipt
+    sent = data.get("message", {}).get("date")
+    if isinstance(sent, int) and time.time() - sent >= 10:
+        log.warning("Delayed Telegram message: %d seconds", time.time() - sent)
     recent[update_id] = None
     if len(recent) > 512:
         recent.popitem(last=False)
     if os.getenv("RENDER_EXTERNAL_URL"):
-        # Render stays up between requests. Acknowledge before slow conversions.
-        background.add_task(dispatch, data)
+        # Confirm quick operations after handling. Long conversions continue on Render.
+        task = asyncio.create_task(dispatch(data))
+        done, _ = await asyncio.wait({task}, timeout=1)
+        if not done:
+            background.add_task(finish, task)
+        elif not task.result():
+            raise HTTPException(503)
     elif not await dispatch(data):
         raise HTTPException(503)
-    return {"ok": True}
+    return receipt
+
+
+async def finish(task):
+    await task
 
 
 async def dispatch(data):
@@ -63,6 +77,9 @@ async def dispatch(data):
         recent.pop(data["update_id"], None)
         log.warning("Webhook failed (%s)", type(exc).__name__)
         return False
+    except Exception:
+        recent.pop(data["update_id"], None)
+        raise
     return True
 
 
@@ -75,6 +92,13 @@ async def register():
     ):
         raise SystemExit("Проверьте WEBHOOK_URL и WEBHOOK_SECRET.")
     async with Bot(token()) as bot:
+        previous = await bot.get_webhook_info()
+        print(
+            "Telegram backlog:",
+            previous.pending_update_count,
+            "last delivery error at:",
+            previous.last_error_date,
+        )
         await bot.set_my_commands(COMMANDS)
         await bot.set_webhook(
             url + "/telegram",
@@ -85,7 +109,10 @@ async def register():
         info = await bot.get_webhook_info()
         if info.url != url + "/telegram":
             raise SystemExit("Telegram не подтвердил адрес.")
-        print("Адрес зарегистрирован. Отправьте боту /id.")
+        print(
+            "Адрес зарегистрирован. Режим:",
+            "relay" if os.getenv("WEBHOOK_URL") else "direct",
+        )
 
 
 if __name__ == "__main__":
