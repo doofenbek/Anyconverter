@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from PIL import Image
 from telegram import Bot, Update
+from telegram.error import BadRequest
 from test_converter import tone
 
 import app
@@ -66,6 +67,25 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             self.tg.send_document.call_args.kwargs["document"][8:12], b"WEBP"
         )
 
+    async def test_expired_button_still_converts(self):
+        self.tg.answer_callback_query.side_effect = BadRequest("Query is too old")
+        with self.assertLogs("bot", "WARNING"):
+            await self.test_buttons_and_cold_start()
+
+    async def test_expired_menu_replies_in_chat(self):
+        self.tg.answer_callback_query.side_effect = BadRequest("Query is too old")
+        with self.assertLogs("bot", "WARNING"):
+            await self.send(
+                callback_query={
+                    "id": "old",
+                    "chat_instance": "abc",
+                    "from": USER,
+                    "data": "to:webp",
+                    "message": BASE,
+                }
+            )
+        self.assertIn("оригинал", self.tg.send_message.call_args.kwargs["text"])
+
     @unittest.skipUnless(PROGRAMS["media"], "FFmpeg absent")
     async def test_voice(self):
         file = {**FILE, "file_name": "hello.wav", "mime_type": "audio/wav"}
@@ -76,6 +96,52 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.tg.send_voice.assert_called_once()
         self.assertIn(b"OpusHead", self.tg.send_voice.call_args.kwargs["voice"])
         self.tg.send_document.assert_not_called()
+
+    @unittest.skipUnless(PROGRAMS["media"], "FFmpeg absent")
+    async def test_mp3_m4a_delivery_modes(self):
+        remote = self.tg.get_file.return_value
+        remote.file_size = 16044
+        remote.download_as_bytearray.return_value = bytearray(tone())
+        file = {**FILE, "file_name": "test.wav"}
+        source = {**BASE, "document": file}
+        await self.send(message=source)
+        menu = self.tg.send_message.call_args.kwargs["reply_markup"]
+        buttons = {
+            button.callback_data for row in menu.inline_keyboard for button in row
+        }
+        for ext in ("mp3", "m4a"):
+            for kind in ("to", "file"):
+                with self.subTest(ext=ext, kind=kind):
+                    self.tg.send_voice.reset_mock()
+                    self.tg.send_document.reset_mock()
+                    data = f"{kind}:{ext}"
+                    self.assertIn(data, buttons)
+                    await self.send(
+                        callback_query={
+                            "id": "click",
+                            "chat_instance": "abc",
+                            "from": USER,
+                            "data": data,
+                            "message": {
+                                **BASE,
+                                "message_id": 10,
+                                "reply_to_message": source,
+                            },
+                        }
+                    )
+                    delivery = (
+                        self.tg.send_voice if kind == "to" else self.tg.send_document
+                    )
+                    delivery.assert_awaited_once()
+                    self.assertEqual(
+                        self.tg.send_voice.await_count
+                        + self.tg.send_document.await_count,
+                        1,
+                    )
+                    params = delivery.call_args.kwargs
+                    self.assertEqual(params["filename"], "test." + ext)
+                    audio = params["voice" if kind == "to" else "document"]
+                    self.assertIn(b"ID3" if ext == "mp3" else b"ftyp", audio[:16])
 
     async def test_private(self):
         with patch.dict(os.environ, {"ALLOWED_USER_IDS": ""}):
@@ -141,4 +207,5 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                         headers={"X-Telegram-Bot-Api-Secret-Token": secret},
                     )
                     self.assertEqual(result.status_code, 200)
+                    self.assertEqual(result.json(), {"ok": True, "update_id": 123})
             self.tg.send_message.assert_called_once()
