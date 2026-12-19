@@ -1,0 +1,22 @@
+name = "anyconverter-inbox"
+main = "worker.mjs"
+compatibility_date = "2026-11-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+ORIGIN = "https://anyconverter.onrender.com"
+
+[[queues.producers]]
+binding = "INBOX"
+queue = "anyconverter-updates"
+
+[[queues.consumers]]
+queue = "anyconverter-updates"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 6
+max_concurrency = 1
+
+[observability]
+enabled = false
