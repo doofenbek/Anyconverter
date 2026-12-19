@@ -1,0 +1,144 @@
+import io
+import os
+import unittest
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from PIL import Image
+from telegram import Bot, Update
+from test_converter import tone
+
+import app
+import bot
+from converter import PROGRAMS
+
+USER = {"id": 22, "first_name": "Дима", "is_bot": False}
+CHAT = {"id": 22, "type": "private"}
+BASE = {
+    "date": int(datetime.now(UTC).timestamp()),
+    "chat": CHAT,
+    "from": USER,
+    "message_id": 1,
+}
+FILE = {"file_id": "abc", "file_unique_id": "file", "file_size": 123}
+PHOTO = {**BASE, "photo": [{**FILE, "width": 120, "height": 120}]}
+
+
+class ChatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tg = AsyncMock(spec=Bot)
+        self.tg.send_message.return_value.message_id = 10
+        patcher = patch.dict(os.environ, {"ALLOWED_USER_IDS": "22"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        bot.menus.clear()
+        app.recent.clear()
+
+    async def send(self, **kwargs):
+        update = Update.de_json({"update_id": 100, **kwargs}, self.tg)
+        await bot.handle(update)
+
+    async def test_buttons_and_cold_start(self):
+        await self.send(message=PHOTO)
+        keyboard = self.tg.send_message.call_args.kwargs["reply_markup"]
+        self.assertIn("to:webp", str(keyboard))
+        self.tg.get_file.assert_not_called()
+        bot.menus.clear()
+        data = io.BytesIO()
+        Image.new("RGB", (120, 120)).save(data, "JPEG")
+        remote = self.tg.get_file.return_value
+        remote.file_size = 1024
+        remote.download_as_bytearray.return_value = bytearray(data.getvalue())
+        menu = {**BASE, "message_id": 10, "reply_to_message": PHOTO}
+        await self.send(
+            callback_query={
+                "id": "click",
+                "chat_instance": "abc",
+                "from": USER,
+                "data": "to:webp",
+                "message": menu,
+            }
+        )
+        self.tg.answer_callback_query.assert_called_once()
+        self.tg.send_document.assert_called_once()
+        self.assertEqual(
+            self.tg.send_document.call_args.kwargs["document"][8:12], b"WEBP"
+        )
+
+    @unittest.skipUnless(PROGRAMS["media"], "FFmpeg absent")
+    async def test_voice(self):
+        file = {**FILE, "file_name": "hello.wav", "mime_type": "audio/wav"}
+        remote = self.tg.get_file.return_value
+        remote.file_size = 1024
+        remote.download_as_bytearray.return_value = bytearray(tone())
+        await self.send(message={**BASE, "document": file, "caption": "голосовое"})
+        self.tg.send_voice.assert_called_once()
+        self.assertIn(b"OpusHead", self.tg.send_voice.call_args.kwargs["voice"])
+        self.tg.send_document.assert_not_called()
+
+    async def test_private(self):
+        with patch.dict(os.environ, {"ALLOWED_USER_IDS": ""}):
+            await self.send(message=PHOTO)
+            self.assertIn("22", self.tg.send_message.call_args.kwargs["text"])
+            self.tg.get_file.assert_not_called()
+        await self.send(
+            message={
+                **BASE,
+                "document": {**FILE, "file_name": "1.mp3", "file_size": 30000000},
+            }
+        )
+        self.assertIn("20", self.tg.send_message.call_args.kwargs["text"])
+
+    async def test_render_registration(self):
+        url = "https://example.onrender.com"
+        env = {
+            "BOT_TOKEN": "100:fixture",
+            "WEBHOOK_URL": "",
+            "RENDER_EXTERNAL_URL": url,
+            "WEBHOOK_SECRET": "a" * 40 + "+/=",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(app, "Bot") as cls,
+            patch.object(app, "load_dotenv"),
+        ):
+            cls.return_value.__aenter__.return_value = self.tg
+            self.tg.get_webhook_info.return_value.url = url + "/telegram"
+            await app.register()
+            self.tg.set_webhook.assert_awaited_once_with(
+                url + "/telegram",
+                secret_token="a" * 40 + "-_",
+                max_connections=1,
+                allowed_updates=["message", "callback_query"],
+            )
+
+    async def test_render_webhook(self):
+        with patch.dict(
+            os.environ, {"RENDER_EXTERNAL_URL": "https://example.onrender.com"}
+        ):
+            await self.test_webhook()
+
+    async def test_webhook(self):
+        secret = "x" * 40
+        data = {"update_id": 123, "message": {**BASE, "text": "/start"}}
+        with (
+            patch.dict(
+                os.environ, {"BOT_TOKEN": "100:fixture", "WEBHOOK_SECRET": secret}
+            ),
+            patch.object(app, "Bot") as cls,
+        ):
+            cls.return_value.__aenter__.return_value = self.tg
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app.app), base_url="https://test"
+            ) as http:
+                forbidden = await http.post("/telegram", json=data)
+                self.assertEqual(forbidden.status_code, 403)
+                for _ in range(2):
+                    result = await http.post(
+                        "/telegram",
+                        json=data,
+                        headers={"X-Telegram-Bot-Api-Secret-Token": secret},
+                    )
+                    self.assertEqual(result.status_code, 200)
+            self.tg.send_message.assert_called_once()
