@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: anyconverter
+    runtime: docker
+    plan: free
+    dockerCommand: python app.py --serve
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: BOT_MODE
+        value: full

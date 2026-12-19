@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!converter.py
+!bot.py
+!worker.py
+!app.py
+!tests/
+!tests/*.py
