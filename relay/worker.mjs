@@ -15,7 +15,8 @@ async function deliver(update, env, timeout) {
   try {
     const response = await fetch(env.ORIGIN + "/telegram", {
       method: "POST",
-      redirect: "error",
+      // Workers accepts manual redirects. Never forward the secret to a new host.
+      redirect: "manual",
       headers: { "Content-Type": "application/json", [header]: env.WEBHOOK_SECRET },
       body: JSON.stringify(update),
       signal: AbortSignal.timeout(timeout),
@@ -60,7 +61,7 @@ export default {
       // A normal GET can start a sleeping instance even when webhook POSTs time out.
       try {
         const check = await fetch(env.ORIGIN + "/", {
-          redirect:"error", signal:AbortSignal.timeout(75000),
+          redirect:"manual", signal:AbortSignal.timeout(75000),
         });
         await check.body?.cancel();
       } catch {

@@ -20,6 +20,26 @@ test("healthy origin needs no queue", async t => {
   assert.equal((await worker.fetch(request(),env)).status,200);
 });
 
+test("redirects stay on the configured origin and never count as receipts", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    calls.push([url, options.redirect]);
+    return Response.redirect("https://elsewhere.invalid/", 307);
+  });
+  const send = t.mock.fn();
+  await worker.fetch(request(), {...env, INBOX:{send}});
+  assert.equal(send.mock.callCount(), 1);
+  const message = {body:update, attempts:1, ack:t.mock.fn(), retry:t.mock.fn()};
+  await worker.queue({messages:[message]},env);
+  assert.equal(message.retry.mock.callCount(), 1);
+  assert.equal(message.ack.mock.callCount(), 0);
+  assert.deepEqual(calls, [
+    [env.ORIGIN+"/telegram", "manual"],
+    [env.ORIGIN+"/", "manual"],
+    [env.ORIGIN+"/telegram", "manual"],
+  ]);
+});
+
 test("HTML, network error or wrong receipt cause durable enqueue before reply", async t => {
   const results = [new Response("<html>Loading</html>"),Response.json({ok:true,update_id:124})];
   t.mock.method(globalThis, "fetch", () => {if (!results.length) throw Error(); return results.shift()});
