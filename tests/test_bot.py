@@ -7,12 +7,12 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from PIL import Image
 from telegram import Bot, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 from test_converter import tone
 
 import app
 import bot
-from converter import PROGRAMS
+from converter import PROGRAMS, convert
 
 USER = {"id": 22, "first_name": "Дима", "is_bot": False}
 CHAT = {"id": 22, "type": "private"}
@@ -109,9 +109,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         buttons = {
             button.callback_data for row in menu.inline_keyboard for button in row
         }
+        self.assertIn("🎵 MP3", str(menu))
         for ext in ("mp3", "m4a"):
             for kind in ("to", "file"):
                 with self.subTest(ext=ext, kind=kind):
+                    self.tg.send_audio.reset_mock()
                     self.tg.send_voice.reset_mock()
                     self.tg.send_document.reset_mock()
                     data = f"{kind}:{ext}"
@@ -129,19 +131,45 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                             },
                         }
                     )
-                    delivery = (
-                        self.tg.send_voice if kind == "to" else self.tg.send_document
-                    )
+                    field = "audio" if ext == "mp3" else "voice"
+                    if kind == "file":
+                        field = "document"
+                    delivery = getattr(self.tg, "send_" + field)
                     delivery.assert_awaited_once()
                     self.assertEqual(
-                        self.tg.send_voice.await_count
+                        self.tg.send_audio.await_count
+                        + self.tg.send_voice.await_count
                         + self.tg.send_document.await_count,
                         1,
                     )
                     params = delivery.call_args.kwargs
                     self.assertEqual(params["filename"], "test." + ext)
-                    audio = params["voice" if kind == "to" else "document"]
+                    if field == "audio":
+                        self.assertEqual(params["title"], "test")
+                    audio = params[field]
                     self.assertIn(b"ID3" if ext == "mp3" else b"ftyp", audio[:16])
+
+    @unittest.skipUnless(PROGRAMS["media"], "FFmpeg absent")
+    async def test_reply_mp3_to_voice(self):
+        ogg = convert(tone(), "wav", "voice")[1]
+        remote = self.tg.get_file.return_value
+        remote.file_size = len(ogg)
+        remote.download_as_bytearray.return_value = bytearray(ogg)
+        original = {**BASE, "voice": {**FILE, "duration": 1, "mime_type": "audio/ogg"}}
+        await self.send(
+            message={
+                **BASE,
+                "message_id": 2,
+                "text": "mp3",
+                "reply_to_message": original,
+            }
+        )
+        self.tg.send_audio.assert_awaited_once()
+        params = self.tg.send_audio.call_args.kwargs
+        self.assertEqual(params["filename"], "voice.mp3")
+        self.assertTrue(params["audio"].startswith(b"ID3"))
+        self.tg.send_voice.assert_not_called()
+        self.tg.send_document.assert_not_called()
 
     async def test_private(self):
         with patch.dict(os.environ, {"ALLOWED_USER_IDS": ""}):
@@ -178,6 +206,35 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 max_connections=1,
                 allowed_updates=["message", "callback_query"],
             )
+
+    async def test_render_recovers_and_reuses_connection(self):
+        env = {
+            "WEBHOOK_URL": "https://relay.example",
+            "WEBHOOK_SECRET": "a" * 40,
+            "BOT_TOKEN": "100:fixture",
+        }
+
+        async def serve():
+            self.assertIs(app.app.state.telegram_bot, self.tg)
+            await app.dispatch(
+                {"update_id": 125, "message": {**BASE, "text": "/start"}}
+            )
+
+        with (
+            patch.dict(os.environ, env),
+            patch.object(app, "Bot") as cls,
+            patch.object(app.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            patch("uvicorn.Server.serve", side_effect=serve),
+        ):
+            cls.return_value.__aenter__.return_value = self.tg
+            self.tg.get_webhook_info.return_value.url = "https://relay.example/telegram"
+            self.tg.set_webhook.side_effect = [NetworkError("temporary"), True]
+            await app.register(serve=True)
+            sleep.assert_awaited_once_with(1)
+            self.assertEqual(cls.call_count, 2)
+            self.assertEqual(cls.return_value.__aexit__.await_count, 2)
+            self.tg.send_message.assert_awaited_once()
+            self.assertFalse(hasattr(app.app.state, "telegram_bot"))
 
     async def test_render_webhook(self):
         with patch.dict(
