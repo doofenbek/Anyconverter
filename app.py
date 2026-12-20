@@ -8,11 +8,12 @@ import secrets
 import sys
 import time
 from collections import OrderedDict
+from contextlib import AsyncExitStack, nullcontext
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from telegram import Bot, Update
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 
 from bot import COMMANDS, handle, token
 
@@ -71,7 +72,9 @@ async def finish(task):
 
 async def dispatch(data):
     try:
-        async with Bot(token()) as bot:
+        # The standalone server keeps one Telegram connection pool until shutdown.
+        shared = getattr(app.state, "telegram_bot", None)
+        async with nullcontext(shared) if shared else Bot(token()) as bot:
             await handle(Update.de_json(data, bot))
     except TelegramError as exc:
         recent.pop(data["update_id"], None)
@@ -83,7 +86,7 @@ async def dispatch(data):
     return True
 
 
-async def register():
+async def register(*, serve=False):
     load_dotenv()
     url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
     secret = webhook_secret()
@@ -91,38 +94,62 @@ async def register():
         r"[A-Za-z0-9_-]{32,256}", secret
     ):
         raise SystemExit("Проверьте WEBHOOK_URL и WEBHOOK_SECRET.")
-    async with Bot(token()) as bot:
-        previous = await bot.get_webhook_info()
-        print(
-            "Telegram backlog:",
-            previous.pending_update_count,
-            "last delivery error at:",
-            previous.last_error_date,
-        )
-        await bot.set_my_commands(COMMANDS)
-        await bot.set_webhook(
-            url + "/telegram",
-            secret_token=secret,
-            max_connections=1,
-            allowed_updates=["message", "callback_query"],
-        )
-        info = await bot.get_webhook_info()
-        if info.url != url + "/telegram":
-            raise SystemExit("Telegram не подтвердил адрес.")
-        print(
-            "Адрес зарегистрирован. Режим:",
-            "relay" if os.getenv("WEBHOOK_URL") else "direct",
-        )
+    async with AsyncExitStack() as stack:
+        for attempt in range(4):
+            try:
+                bot = await stack.enter_async_context(Bot(token()))
+                await configure(bot, url, secret)
+                break
+            except BadRequest:
+                raise
+            except NetworkError:
+                await stack.aclose()
+                if attempt == 3:
+                    raise
+                log.warning("Telegram network error during startup, retrying")
+                await asyncio.sleep(2**attempt)
+
+        if serve:
+            import uvicorn
+
+            config = uvicorn.Config(
+                app, host="0.0.0.0", port=int(os.getenv("PORT", "8080"))
+            )
+            app.state.telegram_bot = bot
+            try:
+                await uvicorn.Server(config).serve()
+            finally:
+                del app.state.telegram_bot
+
+
+async def configure(bot, url, secret):
+    previous = await bot.get_webhook_info()
+    print(
+        "Telegram backlog:",
+        previous.pending_update_count,
+        "last delivery error at:",
+        previous.last_error_date,
+    )
+    await bot.set_my_commands(COMMANDS)
+    await bot.set_webhook(
+        url + "/telegram",
+        secret_token=secret,
+        max_connections=1,
+        allowed_updates=["message", "callback_query"],
+    )
+    info = await bot.get_webhook_info()
+    if info.url != url + "/telegram":
+        raise SystemExit("Telegram не подтвердил адрес.")
+    print(
+        "Адрес зарегистрирован. Режим:",
+        "relay" if os.getenv("WEBHOOK_URL") else "direct",
+    )
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(register())
+        asyncio.run(register(serve="--serve" in sys.argv))
     except TelegramError as exc:
         raise SystemExit(
             f"Ошибка регистрации в Telegram ({type(exc).__name__}). Проверьте BOT_TOKEN и адрес."
         ) from None
-    if "--serve" in sys.argv:
-        import uvicorn
-
-        uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")))

@@ -36,7 +36,7 @@ COMMANDS = [
 HELP = (
     "Пришлите файл, фото, видео или голосовое и выберите формат кнопкой.\n\n"
     "Можно сразу написать нужный формат в подписи или в ответ на файл. "
-    "Например, mp3, png или «голосовое». MP3 и M4A придут как голосовые. "
+    "Например, mp3, png или «голосовое». MP3 придёт как музыка, M4A — как голосовое. "
     "Для скачивания выберите «MP3 файлом» или «M4A файлом».\n\n"
     "Чтобы сохранить исходное качество, отправляйте фото как файл. "
     "Лимиты — 20 МБ на входе и 50 МБ на выходе.\n/formats — что доступно."
@@ -83,8 +83,9 @@ def formats():
     )
     if PROGRAMS["media"]:
         rows.append(
-            "OGG — файл Opus. «Голосовое» — голосовое Opus. MP3 и M4A можно получить "
-            "голосовым или файлом. Из видео можно извлечь звук."
+            "🎵 MP3 открывается в музыкальном плеере. 🎙 M4A приходит голосовым. "
+            "Оба формата можно получить и файлом. «Голосовое» отправляет запись "
+            "в Opus, а OGG — файл Opus. Из видео можно извлечь звук."
         )
     if PROGRAMS["book"]:
         rows.append("EPUB, MOBI и AZW3 конвертируются друг в друга без DRM.")
@@ -140,14 +141,14 @@ def upload(message):
     )
 
 
-VOICE_FORMATS = ("mp3", "m4a")
+AUDIO_CHOICES = {"mp3": "🎵 MP3", "m4a": "🎙 M4A"}
 
 
 def label(dst, as_file=False):
     if dst == "voice":
         return "🎙 Голосовое"
-    if dst in VOICE_FORMATS:
-        return f"{dst.upper()} файлом" if as_file else f"🎙 {dst.upper()}"
+    if dst in AUDIO_CHOICES:
+        return f"{dst.upper()} файлом" if as_file else AUDIO_CHOICES[dst]
     return dst.upper()
 
 
@@ -157,7 +158,7 @@ def keyboard(src):
     if "voice" in targets:
         targets.remove("voice")
         rows.append([InlineKeyboardButton(label("voice"), callback_data="to:voice")])
-        choices = [ext for ext in VOICE_FORMATS if ext in targets]
+        choices = [ext for ext in AUDIO_CHOICES if ext in targets]
         if choices:
             for as_file in (False, True):
                 prefix = "file:" if as_file else "to:"
@@ -228,7 +229,9 @@ async def deliver(message, file, dst, as_file=False):
         "write_timeout": 90,
         "read_timeout": 90,
     }
-    if dst == "voice" or (dst in VOICE_FORMATS and not as_file):
+    if dst == "mp3" and not as_file:
+        await message.reply_audio(result, title=file.name, **options)
+    elif dst == "voice" or (dst == "m4a" and not as_file):
         await message.reply_voice(result, **options)
     else:
         await message.reply_document(
@@ -272,7 +275,7 @@ async def handle(update, context=None):
         file = menus.get(key) or upload(message.reply_to_message)
         action, _, dst = (query.data or "").partition(":")
         as_file = action == "file"
-        if action not in {"to", "file"} or (as_file and dst not in VOICE_FORMATS):
+        if action not in {"to", "file"} or (as_file and dst not in AUDIO_CHOICES):
             await acknowledge(query, "Выберите формат из меню.")
             return
         if not file or dst not in ROUTES.get(file.src, {}):
